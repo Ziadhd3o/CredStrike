@@ -27,6 +27,7 @@ from threading import Thread, Lock, Event, local
 from time import sleep, time
 from urllib.parse import urljoin
 import ftplib
+import logging
 import re
 import socket
 
@@ -51,6 +52,13 @@ DEFAULT_HTTP_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
 )
 
+# Socket/handshake failures (refused, reset, "Error reading SSH protocol
+# banner", EOF before the banner) mean the target is unreachable or its SSH
+# daemon dropped us. They are NOT wrong-password responses, so they must not
+# feed the lockout/cooldown logic. After this many in a row the audit stops:
+# hammering a host that is down only produces noise and wasted attempts.
+MAX_CONSECUTIVE_CONNECTION_ERRORS = 5
+
 
 def extract_csrf_token(html, field_name):
     """
@@ -66,8 +74,8 @@ def extract_csrf_token(html, field_name):
     name = re.escape(field_name)
 
     patterns = (
-        rf"""<input\b[^>]*\bname\s*=\s*["']{name}["'][^>]*\bvalue\s*=\s*["']([^"']*)["']""",
-        rf"""<input\b[^>]*\bvalue\s*=\s*["']([^"']*)["'][^>]*\bname\s*=\s*["']{name}["']""",
+        rf"""<input\b[^>]*\sname\s*=\s*["']{name}["'][^>]*\svalue\s*=\s*["']([^"']*)["']""",
+        rf"""<input\b[^>]*\svalue\s*=\s*["']([^"']*)["'][^>]*\sname\s*=\s*["']{name}["']""",
     )
 
     for pattern in patterns:
@@ -109,11 +117,20 @@ class AttackConfig:
     delay: float = 0.0
     timeout: float = 5.0
 
+    # SSH: retries for transport/handshake errors before an attempt is
+    # reported as a connectivity failure.
+    connect_retries: int = 2
+    connect_retry_delay: float = 1.0
+
     # HTTP login-form specific
     http_url: str = ""
     http_user_field: str = "username"
     http_pass_field: str = "password"
     http_fail_text: str = "invalid"
+    http_success_text: str = ""      # positive success marker (more reliable)
+    http_csrf_field: str = ""        # hidden token field, enables GET + token
+    http_csrf_url: str = ""          # page holding the token (default: http_url)
+    http_user_agent: str = DEFAULT_HTTP_USER_AGENT
 
 
 class SafetyHook:
@@ -142,6 +159,7 @@ class AttemptResult:
 
     success: bool
     detail: str = ""    # target's own failure text, scanned for lockout signs
+    connection_error: bool = False  # transport/handshake failure, not a login
 
 
 class BruteForcer:
@@ -159,6 +177,12 @@ class BruteForcer:
         self.found = []
         self.attempts = 0
         self.account_stats = {}
+        self.halt_reason = ""
+        self._connection_error_streak = 0
+
+        # HTTP state must be per-worker: requests.Session is not thread-safe,
+        # and cookies/keep-alive connections must not leak between workers.
+        self._http_local = local()
 
         self.lock = Lock()
         self.stop_event = Event()
@@ -206,12 +230,8 @@ class BruteForcer:
             self.config.port,
         )
 
-    def test_ssh(self, username, password):
-
-        if paramiko is None:
-            raise RuntimeError(
-                "paramiko is not installed. Run: pip install paramiko"
-            )
+    def _ssh_connect(self, username, password):
+        """Open one authenticated SSH connection, or raise the original error."""
 
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
@@ -228,17 +248,49 @@ class BruteForcer:
                 look_for_keys=False,
                 allow_agent=False,
             )
-            return AttemptResult(True, "authenticated")
-
-        except paramiko.AuthenticationException as error:
-            return AttemptResult(False, str(error) or "authentication failed")
-
-        except (socket.timeout, socket.error, paramiko.SSHException) as error:
-            print(f"[-] Connection issue for {username}: {error}")
-            return AttemptResult(False, f"{type(error).__name__}: {error}")
-
-        finally:
+        except BaseException:
             client.close()
+            raise
+
+        return client
+
+    def test_ssh(self, username, password):
+
+        if paramiko is None:
+            raise RuntimeError(
+                "paramiko is not installed. Run: pip install paramiko"
+            )
+
+        retries = max(int(self.config.connect_retries), 0)
+        last_error = None
+
+        for attempt_number in range(retries + 1):
+
+            try:
+                client = self._ssh_connect(username, password)
+                client.close()
+                return AttemptResult(True, "authenticated")
+
+            except paramiko.AuthenticationException as error:
+                return AttemptResult(False, str(error) or "authentication failed")
+
+            except (socket.timeout, socket.error, EOFError, paramiko.SSHException) as error:
+                # "Error reading SSH protocol banner" / EOF / refused: the
+                # socket died before the password was ever checked.
+                last_error = error
+
+                if attempt_number < retries:
+                    pause = max(float(self.config.connect_retry_delay), 0.0)
+                    if pause:
+                        sleep(pause)
+                    continue
+
+        print(f"[-] Connection issue for {username}: {last_error}")
+        return AttemptResult(
+            False,
+            f"{type(last_error).__name__}: {last_error}",
+            connection_error=True,
+        )
 
     def test_ftp(self, username, password):
 
@@ -266,6 +318,44 @@ class BruteForcer:
             except Exception:
                 ftp.close()
 
+    def _http_session(self):
+        """A requests.Session owned by this worker thread."""
+
+        session = getattr(self._http_local, "session", None)
+
+        if session is None:
+
+            session = requests.Session()
+
+            session.headers.update(
+                {
+                    "User-Agent": self.config.http_user_agent,
+                    "Accept": (
+                        "text/html,application/xhtml+xml,application/xml;"
+                        "q=0.9,*/*;q=0.8"
+                    ),
+                    "Accept-Language": "en-US,en;q=0.9",
+                }
+            )
+
+            self._http_local.session = session
+
+        return session
+
+    def _fetch_csrf_token(self, session):
+        """GET the login page and extract the configured hidden token."""
+
+        page_url = urljoin(
+            self.config.http_url,
+            self.config.http_csrf_url or self.config.http_url,
+        )
+
+        response = session.get(
+            page_url, timeout=self.config.timeout, allow_redirects=True
+        )
+
+        return extract_csrf_token(response.text or "", self.config.http_csrf_field)
+
     def test_http(self, username, password):
 
         payload = {
@@ -274,7 +364,23 @@ class BruteForcer:
         }
 
         try:
-            response = requests.post(
+            session = self._http_session()
+
+            # Fresh server session per attempt: otherwise a successful login
+            # (or a stale cookie) makes every later password look valid.
+            session.cookies.clear()
+
+            if self.config.http_csrf_field:
+                token = self._fetch_csrf_token(session)
+
+                if not token:
+                    return AttemptResult(
+                        False, f"CSRF token field '{self.config.http_csrf_field}' not found"
+                    )
+
+                payload[self.config.http_csrf_field] = token
+
+            response = session.post(
                 self.config.http_url,
                 data=payload,
                 timeout=self.config.timeout,
@@ -282,16 +388,29 @@ class BruteForcer:
             )
 
             body = response.text or ""
-            detail = f"HTTP {response.status_code} {response.reason}: {body[:200]}"
+            status = response.status_code
+            reason = (response.reason or "").strip()
+            detail = f"HTTP {status} {reason}: {body[:200]}".rstrip()
 
-            # WAF / throttle responses are never a valid login.
-            if response.status_code in (403, 429):
+            # Throttling, WAF blocks and auth challenges are never a login.
+            if status in (401, 403, 429):
                 return AttemptResult(False, detail)
 
-            if self.config.http_fail_text.lower() not in body.lower():
-                return AttemptResult(True, "authenticated")
+            # Anything outside 2xx/3xx (500, 502, ...) is not a valid session.
+            if not 200 <= status < 400:
+                return AttemptResult(False, detail)
 
-            return AttemptResult(False, detail)
+            body_lower = body.lower()
+
+            if self.config.http_success_text:
+                if self.config.http_success_text.lower() in body_lower:
+                    return AttemptResult(True, "authenticated")
+                return AttemptResult(False, detail)
+
+            if self.config.http_fail_text.lower() in body_lower:
+                return AttemptResult(False, detail)
+
+            return AttemptResult(True, "authenticated")
 
         except requests.RequestException as error:
             print(f"[-] Connection issue for {username}: {error}")
@@ -333,6 +452,34 @@ class BruteForcer:
         result = self._execute(username, password)
 
         self._count_attempt(username, result.success)
+
+        if result.connection_error:
+            # Keep transport failures out of the lockout/cooldown engine: a
+            # dropped socket is not evidence that the password was wrong.
+            with self.lock:
+                self._connection_error_streak += 1
+                streak = self._connection_error_streak
+                halt = (
+                    streak >= MAX_CONSECUTIVE_CONNECTION_ERRORS
+                    and not self.stop_event.is_set()
+                )
+
+                if halt:
+                    self.halt_reason = (
+                        f"target unreachable - {streak} consecutive connection "
+                        "error(s), last: " + result.detail
+                    )
+                    self.stop_event.set()
+
+            if halt:
+                print(f"\n[x] {self.halt_reason}")
+                print("[x] Check that the host is up and sshd is listening.\n")
+
+            return
+
+        with self.lock:
+            self._connection_error_streak = 0
+
         self.safety.after_attempt(result.success, username, result.detail)
 
         if self.safety.should_stop():
@@ -343,6 +490,50 @@ class BruteForcer:
 
         if self.config.delay:
             sleep(self.config.delay)
+
+    def _validate_http_config(self):
+
+        url = self.config.http_url.strip()
+
+        if not url.lower().startswith(("http://", "https://")):
+            raise ValueError(
+                "HTTP audit requires a login form URL starting with "
+                "http:// or https://"
+            )
+
+        page_url = urljoin(url, self.config.http_csrf_url.strip() or url)
+
+        if not page_url.lower().startswith(("http://", "https://")):
+            raise ValueError(
+                "The CSRF token page must be an absolute http:// or https:// URL"
+            )
+
+    def _preflight_http(self):
+        """
+        Fetch the login page once before queueing work, so a misconfigured
+        CSRF field name fails fast instead of wasting thousands of attempts.
+        """
+
+        if not self.config.http_csrf_field:
+            return
+
+        session = requests.Session()
+        session.headers.update({"User-Agent": self.config.http_user_agent})
+
+        try:
+            token = self._fetch_csrf_token(session)
+        except requests.RequestException as error:
+            raise RuntimeError(f"Could not fetch the login page: {error}")
+        finally:
+            session.close()
+
+        if not token:
+            raise ValueError(
+                f"CSRF field '{self.config.http_csrf_field}' was not found on "
+                f"{self.config.http_csrf_url or self.config.http_url}"
+            )
+
+        print("[*] CSRF token field found on the login page")
 
     def _drain(self, job_queue):
         """Mark queued jobs done so run() can finish after a halt."""
@@ -407,6 +598,17 @@ class BruteForcer:
             raise RuntimeError(
                 "paramiko is not installed. Run: pip install paramiko"
             )
+
+        if self.config.service == "ssh":
+            # Paramiko logs a full traceback ("Exception (client): Error reading
+            # SSH protocol banner") from its transport thread for every failed
+            # handshake. We report those failures ourselves, so keep the noise
+            # out of the console.
+            logging.getLogger("paramiko.transport").setLevel(logging.CRITICAL)
+
+        if self.config.service == "http":
+            self._validate_http_config()
+            self._preflight_http()
 
         passwords = self.load_passwords()
 
@@ -477,6 +679,8 @@ class BruteForcer:
 
         halted = self.stop_event.is_set() or self.safety.should_stop()
         reason = getattr(self.safety, "halt_reason", "") if halted else ""
+        if halted and not reason:
+            reason = self.halt_reason
 
         if halted:
             print(f"[!] Audit stopped early: {reason or 'stopped'}")
@@ -655,6 +859,18 @@ def main():
         config_kwargs["http_fail_text"] = input(
             "[?] Text present only on failed login (default 'invalid'): "
         ).strip() or "invalid"
+        config_kwargs["http_success_text"] = input(
+            "[?] Text present only on successful login (blank = detect by "
+            "absence of the failure text): "
+        ).strip()
+        config_kwargs["http_csrf_field"] = input(
+            "[?] CSRF/hidden token field name (blank if the form has none): "
+        ).strip()
+
+        if config_kwargs["http_csrf_field"]:
+            config_kwargs["http_csrf_url"] = input(
+                "[?] Page containing the token (blank = login form URL): "
+            ).strip()
 
     config = AttackConfig(**config_kwargs)
 
