@@ -34,6 +34,25 @@ except ImportError:
     paramiko = None
 
 
+def resolve_input_path(raw_path):
+    """
+    Return the candidate locations for a user-supplied path, in priority order.
+
+    Relative paths are tried against the current working directory first, then
+    against this file's directory, so a wordlist kept next to this script is
+    found no matter where the script is launched from. Surrounding quotes are
+    stripped to tolerate copy-pasted paths.
+    """
+
+    cleaned = raw_path.strip().strip('"').strip("'")
+    candidate = Path(cleaned).expanduser()
+
+    if candidate.is_absolute():
+        return [candidate]
+
+    return [Path.cwd() / candidate, Path(__file__).resolve().parent / candidate]
+
+
 @dataclass
 class AttackConfig:
     service: str            # "ssh" | "ftp" | "http"
@@ -215,10 +234,16 @@ class BruteForcer:
 
     def load_passwords(self):
 
-        wordlist = Path(self.config.wordlist_path)
-
-        if not wordlist.exists():
-            raise FileNotFoundError(f"Wordlist not found: {wordlist}")
+        for wordlist in resolve_input_path(self.config.wordlist_path):
+            if wordlist.exists():
+                break
+        else:
+            tried = "\n".join(
+                f"  - {path}" for path in resolve_input_path(self.config.wordlist_path)
+            )
+            raise FileNotFoundError(
+                f"Wordlist not found: {self.config.wordlist_path}\nTried:\n{tried}"
+            )
 
         return [
             line.strip()
@@ -311,14 +336,13 @@ def get_usernames():
         "[?] Username(s), comma-separated (or path to a username file): "
     ).strip()
 
-    path = Path(raw)
-
-    if path.exists():
-        return [
-            line.strip()
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+    for path in resolve_input_path(raw):
+        if path.exists():
+            return [
+                line.strip()
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
 
     return [username.strip() for username in raw.split(",") if username.strip()]
 

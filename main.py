@@ -1,6 +1,7 @@
 from pyfiglet import Figlet
 from time import sleep
 import Modules.CredGen
+import Modules.CredAttack
 import os
 
 def clear_screen():
