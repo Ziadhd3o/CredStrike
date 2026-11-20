@@ -4,3 +4,7 @@ __pycache__/
 !requirements.txt
 .venv/
 venv/
+*.db
+*.db-wal
+*.db-shm
+Modules/__pycache__/

@@ -24,6 +24,13 @@ from time import sleep
 import re
 
 
+# Characters allowed in a generated entry: word characters (letters, digits,
+# underscore, and unicode letters for accented names), the punctuation used by
+# the mutations below (_ . ! @ and suffixes), plus punctuation commonly found
+# in real passwords and in profile values such as "Acme Corp" or "O'Brien".
+WORD_PATTERN = re.compile(r"[\w!@#$%^&*()\-+=.,' ]+", re.UNICODE)
+
+
 @dataclass
 class Profile:
     first_name: str
@@ -75,7 +82,7 @@ class WordlistGenerator:
         if not self.min_length <= len(word) <= self.max_length:
             return False
 
-        return bool(re.fullmatch(pattern, word))
+        return bool(WORD_PATTERN.fullmatch(word))
 
     def add_word(self, word):
 
@@ -224,6 +231,10 @@ class WordlistGenerator:
 
         sorted_words = sorted(self.words)
 
+        if not sorted_words:
+            print("\n[-] No entries passed validation; nothing to export.")
+            return
+
         output_file.write_text(
             "\n".join(sorted_words) + "\n",
             encoding="utf-8"
@@ -235,13 +246,18 @@ class WordlistGenerator:
         print(f"[+] Size: {output_file.stat().st_size} bytes")
 
 
-def get_positive_integer(message):
+def get_positive_integer(message, default=None):
 
     while True:
 
+        raw = input(message).strip()
+
+        if not raw and default is not None:
+            return default
+
         try:
 
-            value = int(input(message))
+            value = int(raw)
 
             if value > 0:
                 return value
@@ -311,7 +327,8 @@ def main():
         print("[-] Please enter the values again.\n")
 
     max_words = get_positive_integer(
-        "\n[?] Maximum number of entries (default 50000): "
+        "\n[?] Maximum number of entries (default 50000): ",
+        default=50000,
     )
 
     generator = WordlistGenerator(

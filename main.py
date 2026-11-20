@@ -2,6 +2,8 @@ from pyfiglet import Figlet
 from time import sleep
 import Modules.CredGen
 import Modules.CredAttack
+import Modules.CredSafety
+import Modules.CredHistory
 import os
 
 def clear_screen():
@@ -21,7 +23,12 @@ while True:
     print ("||    [+] 0. Exit                                                         ||")
     print ("||                                                                        ||")
     print ("============================================================================")
-    choice = int(input("[?] Select an option: "))
+    try:
+        choice = int(input("[?] Select an option: "))
+    except ValueError:
+        print("[-] Invalid choice. Enter a menu number.")
+        sleep(1)
+        continue
     match choice:
         case 1: # Member 1
             print("[+] running CredGen")
@@ -38,6 +45,10 @@ while True:
             Modules.CredAttack.main()
         case 4: # Member 4
             clear_screen()
+            if not hasattr(Modules.CredHistory, "main"):
+                print("[-] CredHistory is not implemented yet.")
+                input("[?] Press Enter to return to the menu...")
+                continue
             print("[+] running CredHistory")
             Modules.CredHistory.main()
         case 0:
